@@ -15,6 +15,27 @@
 // budget plus a global budget across the whole set keep the run
 // inside the 60 s wall limit.
 //
+// Speed (round 2): the round-1 solver timed out on the server
+// (60 s wall) while running in ~23 s locally, so the server sandbox
+// is >2.5x slower than this machine. The hot paths were reworked
+// for speed without changing results:
+//   - lineSolve no longer allocates per call: all DP tables and
+//     helper arrays live in a per-puzzle scratch object and are
+//     reused across the ~1M line solves of a run.
+//   - the forced-cell scan of lineSolve used to be O(L*k*len)
+//     (for each unknown cell, each block, each start covering it);
+//     it is now O(L*k): per block, every valid start marks its
+//     whole interval in a difference array, and one prefix pass
+//     tells which cells can be filled.
+//   - propagate reuses its dirty flags, queue, forced list and
+//     line buffer instead of allocating them per call.
+//   - probing keeps its round-1 strength (it is what solves the
+//     mid-size puzzles) but has a generous per-call trial cap as a
+//     safety valve, and the loose large puzzles get a much smaller
+//     budget, so they stop burning time on searches that never solve.
+// The DFS branching order and the set of deductions are unchanged,
+// so solved puzzles still solve with the same grids.
+//
 // I/O contract: each instance lives in <input>/<id>/puzzle.txt and the
 // answer goes to <output>/<id>/solution.txt. Directories come from
 // MAKEFUN_INPUT_DIR / MAKEFUN_OUTPUT_DIR (defaults /input, /output).
@@ -30,8 +51,9 @@ const PER_PUZZLE_CAP = 600000;
 const NODE_BUDGET = 200000;
 // Global cap across the whole set, so the run stays well inside the
 // 60 s wall budget even if several puzzles are very hard.
-const GLOBAL_LINE_BUDGET = 1400000;
+const GLOBAL_LINE_BUDGET = 800000;
 const MAX_PROBE_PASSES = 12;
+const MAX_PROBE_TRIALS_PER_CALL = 50000;
 const PLACEMENT_CAP = 1000000;
 
 let globalLineSolves = 0;
@@ -47,11 +69,51 @@ interface Puzzle {
   cols: Clues;
 }
 
+// Scratch buffers reused across every line solve / propagation of
+// one puzzle. The solver is single-threaded and these calls never
+// nest, so sharing them is safe and removes ~1M throwaway array
+// allocations per run.
+interface Scratch {
+  canFill: Uint8Array;
+  canEmpty: Uint8Array;
+  pref: Int32Array;
+  fwd: Uint8Array;
+  bwd: Uint8Array;
+  cnt: Float64Array;
+  diff: Int32Array;
+  known: Int8Array;
+  rowDirty: Uint8Array;
+  colDirty: Uint8Array;
+  queue: Int32Array;
+  forced: Array<[number, number]>;
+}
+
+function makeScratch(maxL: number, maxK: number, w: number, h: number): Scratch {
+  const cells = (maxL + 1) * (maxK + 1);
+  return {
+    canFill: new Uint8Array(maxL),
+    canEmpty: new Uint8Array(maxL),
+    pref: new Int32Array(maxL + 1),
+    fwd: new Uint8Array(cells),
+    bwd: new Uint8Array(cells),
+    cnt: new Float64Array(cells),
+    diff: new Int32Array(maxL + 1),
+    known: new Int8Array(Math.max(w, h)),
+    rowDirty: new Uint8Array(h),
+    colDirty: new Uint8Array(w),
+    // A line can be re-queued once per forced cell in it, so the
+    // queue can grow well past w+h; size it for the worst case.
+    queue: new Int32Array(w * h + w + h),
+    forced: [],
+  };
+}
+
 interface Ctx {
   puzzle: Puzzle;
   lineSolves: number;
   nodes: number;
   lineBudget: number;
+  scr: Scratch;
 }
 
 function parsePuzzle(text: string): Puzzle {
@@ -69,96 +131,109 @@ function parsePuzzle(text: string): Puzzle {
   return { width: width!, height: height!, rows, cols };
 }
 
-// Prefix sums of canFill, so "does block [s, s+len) fit" is O(1).
-function fillPrefix(canFill: Uint8Array): Int32Array {
-  const pref = new Int32Array(canFill.length + 1);
-  for (let i = 0; i < canFill.length; i++) pref[i + 1] = pref[i]! + canFill[i]!;
-  return pref;
-}
-
 // Exact line solve. `known` holds UNKNOWN/EMPTY/FILLED per cell.
 // Returns false on contradiction, otherwise fills `out` with the
 // forced [index, value] assignments (cells every consistent placement
-// agrees on). Forward/backward DP over block placements.
+// agrees on). Forward/backward DP over block placements; all working
+// arrays come from `scr`, so no allocation happens here.
 function lineSolve(
   known: Int8Array,
   blocks: number[],
   out: Array<[number, number]>,
+  scr: Scratch,
 ): boolean {
   const L = known.length;
   const k = blocks.length;
-  const canFill = new Uint8Array(L);
-  const canEmpty = new Uint8Array(L);
+  const stride = k + 1;
+  const { canFill, canEmpty, pref, fwd, bwd, diff } = scr;
   for (let i = 0; i < L; i++) {
     canFill[i] = known[i] !== EMPTY ? 1 : 0;
     canEmpty[i] = known[i] !== FILLED ? 1 : 0;
   }
-  const pref = fillPrefix(canFill);
+  pref[0] = 0;
+  for (let i = 0; i < L; i++) pref[i + 1] = pref[i]! + canFill[i]!;
   const fits = (s: number, len: number): boolean => pref[s + len]! - pref[s]! === len;
   // fwd[pos][b]: first b blocks fit inside cells [0, pos).
-  const fwd = new Uint8Array((L + 1) * (k + 1));
+  const fwdLen = (L + 1) * stride;
+  fwd.fill(0, 0, fwdLen);
   fwd[0] = 1;
   for (let pos = 1; pos <= L; pos++) {
+    const base = pos * stride;
+    const prev = (pos - 1) * stride;
+    const ce = canEmpty[pos - 1]!;
     for (let b = 0; b <= k; b++) {
       let v = 0;
-      if (canEmpty[pos - 1] && fwd[(pos - 1) * (k + 1) + b]) v = 1;
-      if (!v && b >= 1) {
+      if (ce && fwd[prev + b]) v = 1;
+      else if (b >= 1) {
         const len = blocks[b - 1]!;
         if (pos >= len && fits(pos - len, len)) {
           if (b === 1) {
-            if (fwd[(pos - len) * (k + 1)]) v = 1;
-          } else if (canEmpty[pos - len - 1] && fwd[(pos - len - 1) * (k + 1) + (b - 1)]) {
+            if (fwd[(pos - len) * stride]) v = 1;
+          } else if (canEmpty[pos - len - 1] && fwd[(pos - len - 1) * stride + (b - 1)]) {
             v = 1;
           }
         }
       }
-      fwd[pos * (k + 1) + b] = v;
+      fwd[base + b] = v;
     }
   }
-  if (!fwd[L * (k + 1) + k]) return false;
+  if (!fwd[L * stride + k]) return false;
   // bwd[pos][b]: blocks b..k-1 fit inside cells [pos, L).
-  const bwd = new Uint8Array((L + 1) * (k + 1));
-  bwd[L * (k + 1) + k] = 1;
+  bwd.fill(0, 0, fwdLen);
+  bwd[L * stride + k] = 1;
   for (let pos = L - 1; pos >= 0; pos--) {
+    const base = pos * stride;
+    const next = (pos + 1) * stride;
+    const ce = canEmpty[pos]!;
     for (let b = 0; b <= k; b++) {
       let v = 0;
-      if (canEmpty[pos] && bwd[(pos + 1) * (k + 1) + b]) v = 1;
-      if (!v && b < k) {
+      if (ce && bwd[next + b]) v = 1;
+      else if (b < k) {
         const len = blocks[b]!;
         if (pos + len <= L && fits(pos, len)) {
           if (b === k - 1) {
-            if (bwd[(pos + len) * (k + 1) + k]) v = 1;
-          } else if (canEmpty[pos + len] && bwd[(pos + len + 1) * (k + 1) + (b + 1)]) {
+            if (bwd[(pos + len) * stride + k]) v = 1;
+          } else if (pos + len < L && canEmpty[pos + len] && bwd[(pos + len + 1) * stride + (b + 1)]) {
             v = 1;
           }
         }
       }
-      bwd[pos * (k + 1) + b] = v;
+      bwd[base + b] = v;
+    }
+  }
+  // Which cells can be filled: for each block, every valid start
+  // marks its whole interval in a difference array, so one prefix
+  // pass answers "can this cell be filled" for all cells at once.
+  // (Same set of placements as the old per-cell scan, just
+  // enumerated per block instead of per cell.)
+  diff.fill(0, 0, L + 1);
+  for (let j = 0; j < k; j++) {
+    const len = blocks[j]!;
+    for (let s = 0; s + len <= L; s++) {
+      if (!fits(s, len)) continue;
+      if (!fwd[s * stride + j]) continue;
+      if (j === k - 1) {
+        if (!bwd[(s + len) * stride + k]) continue;
+      } else {
+        if (s + len >= L || !canEmpty[s + len]) continue;
+        if (!bwd[(s + len + 1) * stride + (j + 1)]) continue;
+      }
+      diff[s]!++;
+      diff[s + len]!--;
     }
   }
   out.length = 0;
+  let run = 0;
   for (let i = 0; i < L; i++) {
+    run += diff[i]!;
     if (known[i] !== UNKNOWN) continue; // already decided, nothing to learn
-    let filledPossible = 0;
-    for (let j = 0; j < k && !filledPossible; j++) {
-      const len = blocks[j]!;
-      const sMin = Math.max(0, i - len + 1);
-      const sMax = Math.min(i, L - len);
-      for (let s = sMin; s <= sMax; s++) {
-        if (!fits(s, len)) continue;
-        if (!fwd[s * (k + 1) + j]) continue;
-        if (j === k - 1) {
-          if (bwd[(s + len) * (k + 1) + k]) { filledPossible = 1; break; }
-        } else if (canEmpty[s + len] && bwd[(s + len + 1) * (k + 1) + (j + 1)]) {
-          filledPossible = 1;
-          break;
-        }
-      }
-    }
+    const filledPossible = run > 0;
     let emptyPossible = 0;
     if (canEmpty[i]) {
+      const fBase = i * stride;
+      const bBase = (i + 1) * stride;
       for (let b = 0; b <= k; b++) {
-        if (fwd[i * (k + 1) + b] && bwd[(i + 1) * (k + 1) + b]) {
+        if (fwd[fBase + b] && bwd[bBase + b]) {
           emptyPossible = 1;
           break;
         }
@@ -172,34 +247,39 @@ function lineSolve(
 }
 
 // Number of placements of `blocks` consistent with `known`, capped.
-function countPlacements(known: Int8Array, blocks: number[]): number {
+function countPlacements(known: Int8Array, blocks: number[], scr: Scratch): number {
   const L = known.length;
   const k = blocks.length;
-  const canFill = new Uint8Array(L);
-  const canEmpty = new Uint8Array(L);
+  const stride = k + 1;
+  const { canFill, canEmpty, pref, cnt } = scr;
   for (let i = 0; i < L; i++) {
     canFill[i] = known[i] !== EMPTY ? 1 : 0;
     canEmpty[i] = known[i] !== FILLED ? 1 : 0;
   }
-  const pref = fillPrefix(canFill);
+  pref[0] = 0;
+  for (let i = 0; i < L; i++) pref[i + 1] = pref[i]! + canFill[i]!;
   const fits = (s: number, len: number): boolean => pref[s + len]! - pref[s]! === len;
-  const cnt = new Float64Array((L + 1) * (k + 1));
+  const cntLen = (L + 1) * stride;
+  cnt.fill(0, 0, cntLen);
   cnt[0] = 1;
   for (let pos = 1; pos <= L; pos++) {
+    const base = pos * stride;
+    const prev = (pos - 1) * stride;
+    const ce = canEmpty[pos - 1]!;
     for (let b = 0; b <= k; b++) {
       let v = 0;
-      if (canEmpty[pos - 1]) v += cnt[(pos - 1) * (k + 1) + b]!;
+      if (ce) v += cnt[prev + b]!;
       if (b >= 1) {
         const len = blocks[b - 1]!;
         if (pos >= len && fits(pos - len, len)) {
-          if (b === 1) v += cnt[(pos - len) * (k + 1)]!;
-          else if (canEmpty[pos - len - 1]) v += cnt[(pos - len - 1) * (k + 1) + (b - 1)]!;
+          if (b === 1) v += cnt[(pos - len) * stride]!;
+          else if (canEmpty[pos - len - 1]) v += cnt[(pos - len - 1) * stride + (b - 1)]!;
         }
       }
-      cnt[pos * (k + 1) + b] = v > PLACEMENT_CAP ? PLACEMENT_CAP : v;
+      cnt[base + b] = v > PLACEMENT_CAP ? PLACEMENT_CAP : v;
     }
   }
-  return cnt[L * (k + 1) + k]!;
+  return cnt[L * stride + k]!;
 }
 
 function checkBudget(ctx: Ctx): void {
@@ -222,14 +302,16 @@ function propagate(
   seedCols: number[] | null,
 ): boolean {
   const { width: w, height: h, rows, cols } = ctx.puzzle;
-  const rowDirty = new Uint8Array(h);
-  const colDirty = new Uint8Array(w);
-  const queue: number[] = [];
+  const { rowDirty, colDirty, queue, forced, known } = ctx.scr;
+  rowDirty.fill(0);
+  colDirty.fill(0);
+  let head = 0;
+  let tail = 0;
   const pushRow = (r: number): void => {
-    if (!rowDirty[r]) { rowDirty[r] = 1; queue.push(r); }
+    if (!rowDirty[r]) { rowDirty[r] = 1; queue[tail++] = r; }
   };
   const pushCol = (c: number): void => {
-    if (!colDirty[c]) { colDirty[c] = 1; queue.push(h + c); }
+    if (!colDirty[c]) { colDirty[c] = 1; queue[tail++] = h + c; }
   };
   if (seedRows === null || seedCols === null) {
     for (let r = 0; r < h; r++) pushRow(r);
@@ -238,10 +320,7 @@ function propagate(
     for (const r of seedRows) pushRow(r);
     for (const c of seedCols) pushCol(c);
   }
-  const forced: Array<[number, number]> = [];
-  const known = new Int8Array(Math.max(w, h));
-  let head = 0;
-  while (head < queue.length) {
+  while (head < tail) {
     const id = queue[head++]!;
     if (id < h) {
       const r = id;
@@ -250,7 +329,7 @@ function propagate(
       ctx.lineSolves++;
       globalLineSolves++;
       checkBudget(ctx);
-      if (!lineSolve(known.subarray(0, w), rows[r]!, forced)) return false;
+      if (!lineSolve(known.subarray(0, w), rows[r]!, forced, ctx.scr)) return false;
       for (const [c, v] of forced) {
         if (grid[r * w + c] === UNKNOWN) {
           grid[r * w + c] = v;
@@ -264,7 +343,7 @@ function propagate(
       ctx.lineSolves++;
       globalLineSolves++;
       checkBudget(ctx);
-      if (!lineSolve(known.subarray(0, h), cols[c]!, forced)) return false;
+      if (!lineSolve(known.subarray(0, h), cols[c]!, forced, ctx.scr)) return false;
       for (const [r, v] of forced) {
         if (grid[r * w + c] === UNKNOWN) {
           grid[r * w + c] = v;
@@ -290,9 +369,12 @@ function isSolved(grid: Int8Array): boolean {
 
 // Probing: for each unknown cell (row-major), try both values with
 // propagation; a contradicting value is ruled out. Mutates `grid`.
-// Returns 'solved', 'contradiction', or 'stuck'.
+// Returns 'solved', 'contradiction', or 'stuck'. Bounded: at most
+// MAX_PROBE_PASSES passes and MAX_PROBE_TRIALS_PER_CALL trial
+// propagations per call, so probing can never dominate the run.
 function probe(grid: Int8Array, ctx: Ctx): string {
   const { width: w } = ctx.puzzle;
+  let trials = 0;
   for (let pass = 0; pass < MAX_PROBE_PASSES; pass++) {
     let progress = false;
     for (let idx = 0; idx < grid.length; idx++) {
@@ -300,6 +382,8 @@ function probe(grid: Int8Array, ctx: Ctx): string {
       const r = Math.floor(idx / w);
       const c = idx % w;
       for (const v of [EMPTY, FILLED]) {
+        if (trials >= MAX_PROBE_TRIALS_PER_CALL) return isSolved(grid) ? 'solved' : 'stuck';
+        trials++;
         const copy = grid.slice();
         copy[idx] = v;
         checkBudget(ctx);
@@ -322,7 +406,7 @@ function probe(grid: Int8Array, ctx: Ctx): string {
 // consistent placements; ties: rows first, then lowest index).
 function chooseBranchCell(grid: Int8Array, ctx: Ctx): number {
   const { width: w, height: h, rows, cols } = ctx.puzzle;
-  const known = new Int8Array(Math.max(w, h));
+  const known = ctx.scr.known;
   let bestCount = Number.POSITIVE_INFINITY;
   let bestIsRow = true;
   let bestIdx = -1;
@@ -333,7 +417,7 @@ function chooseBranchCell(grid: Int8Array, ctx: Ctx): number {
       if (known[c] === UNKNOWN) unknowns++;
     }
     if (unknowns === 0) continue;
-    const n = countPlacements(known.subarray(0, w), rows[r]!);
+    const n = countPlacements(known.subarray(0, w), rows[r]!, ctx.scr);
     if (n < bestCount) {
       bestCount = n;
       bestIsRow = true;
@@ -347,7 +431,7 @@ function chooseBranchCell(grid: Int8Array, ctx: Ctx): number {
       if (known[r] === UNKNOWN) unknowns++;
     }
     if (unknowns === 0) continue;
-    const n = countPlacements(known.subarray(0, h), cols[c]!);
+    const n = countPlacements(known.subarray(0, h), cols[c]!, ctx.scr);
     if (n < bestCount) {
       bestCount = n;
       bestIsRow = false;
@@ -392,7 +476,7 @@ function dfs(grid: Int8Array, ctx: Ctx, seedRows: number[] | null, seedCols: num
 // Smallest placement count over all lines that still have unknowns.
 function minPlacementCount(grid: Int8Array, ctx: Ctx): number {
   const { width: w, height: h, rows, cols } = ctx.puzzle;
-  const known = new Int8Array(Math.max(w, h));
+  const known = ctx.scr.known;
   let best = Number.POSITIVE_INFINITY;
   for (let r = 0; r < h; r++) {
     let unknowns = 0;
@@ -401,7 +485,7 @@ function minPlacementCount(grid: Int8Array, ctx: Ctx): number {
       if (known[c] === UNKNOWN) unknowns++;
     }
     if (unknowns === 0) continue;
-    const n = countPlacements(known.subarray(0, w), rows[r]!);
+    const n = countPlacements(known.subarray(0, w), rows[r]!, ctx.scr);
     if (n < best) best = n;
   }
   for (let c = 0; c < w; c++) {
@@ -411,7 +495,7 @@ function minPlacementCount(grid: Int8Array, ctx: Ctx): number {
       if (known[r] === UNKNOWN) unknowns++;
     }
     if (unknowns === 0) continue;
-    const n = countPlacements(known.subarray(0, h), cols[c]!);
+    const n = countPlacements(known.subarray(0, h), cols[c]!, ctx.scr);
     if (n < best) best = n;
   }
   return best;
@@ -419,25 +503,33 @@ function minPlacementCount(grid: Int8Array, ctx: Ctx): number {
 
 function solvePuzzle(puzzle: Puzzle): Int8Array {
   const cells = puzzle.width * puzzle.height;
+  const maxL = Math.max(puzzle.width, puzzle.height);
+  let maxK = 0;
+  for (const cl of [...puzzle.rows, ...puzzle.cols]) {
+    if (cl.length > maxK) maxK = cl.length;
+  }
   const ctx: Ctx = {
     puzzle,
     lineSolves: 0,
     nodes: 0,
     lineBudget: PER_PUZZLE_CAP,
+    scr: makeScratch(maxL, maxK, puzzle.width, puzzle.height),
   };
   const grid = new Int8Array(cells).fill(UNKNOWN);
   try {
     // Gauge difficulty first: propagate once, then look at the most
     // constrained line's placement count. Tractable puzzles get the
-    // full budget; very loose ones (huge counts) get a small budget,
-    // since they are almost certainly out of reach for exact search
-    // and the work is better spent elsewhere.
+    // full budget; very loose ones get a small budget, since they
+    // are almost certainly out of reach for exact search and the
+    // work is better spent elsewhere.
     if (propagate(grid, ctx, null, null) && !isSolved(grid)) {
       const minCount = minPlacementCount(grid, ctx);
       ctx.lineBudget =
-        minCount <= 20000 ? PER_PUZZLE_CAP : minCount <= 150000 ? 150000 : 60000;
+        minCount <= 20000 ? PER_PUZZLE_CAP : minCount <= 150000 ? 40000 : 8000;
     }
-    const solved = dfs(grid, ctx, null, null);
+    // The grid is already at a fixed point from the propagate above,
+    // so the root DFS call needs no seeds.
+    const solved = dfs(grid, ctx, [], []);
     if (solved !== null) return solved;
   } catch (e) {
     if (!(e instanceof BudgetExceeded)) throw e;
